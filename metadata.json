@@ -1,0 +1,6 @@
+{
+  "name": "JARVIS AI",
+  "description": "Real-time voice-to-voice AI assistant with witty conversation, live captions, and instant photo lookup.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
