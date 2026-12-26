@@ -42,7 +42,11 @@ export class AudioStreamer {
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
 
     if (!this.outputCtx || this.outputCtx.state === 'closed') {
-      this.outputCtx = new AudioCtx({ sampleRate: 24000 });
+      try {
+        this.outputCtx = new AudioCtx({ sampleRate: 24000 });
+      } catch {
+        this.outputCtx = new AudioCtx();
+      }
       this.outputAnalyser = this.outputCtx.createAnalyser();
       this.outputAnalyser.fftSize = 128;
       this.outputAnalyser.smoothingTimeConstant = 0.72;
@@ -64,7 +68,11 @@ export class AudioStreamer {
       },
     });
 
-    this.inputCtx = new AudioCtx({ sampleRate: 16000 });
+    try {
+      this.inputCtx = new AudioCtx({ sampleRate: 16000 });
+    } catch {
+      this.inputCtx = new AudioCtx();
+    }
     if (this.inputCtx.state === 'suspended') {
       await this.inputCtx.resume();
     }

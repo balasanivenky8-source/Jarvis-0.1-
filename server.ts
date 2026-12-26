@@ -375,6 +375,22 @@ async function startServer(): Promise<void> {
   const app = express();
   app.use(express.json({ limit: "1mb" }));
 
+  // Allow packaged Android APK (Capacitor https://localhost) to call /api endpoints.
+  app.use("/api", (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    }
+    if (req.method === "OPTIONS") {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.get("/api/health", (_req, res) => {
     res.json({
       ok: true,
@@ -400,7 +416,21 @@ async function startServer(): Promise<void> {
   });
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: "/ws/live" });
+  const wss = new WebSocketServer({ noServer: true });
+
+  // Handle /ws/live upgrades explicitly so Vite middleware never interferes.
+  server.on("upgrade", (req, socket, head) => {
+    try {
+      const parsed = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+      if (parsed.pathname === "/ws/live") {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          wss.emit("connection", ws, req);
+        });
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
 
   wss.on("connection", async (clientWs, req) => {
     const urlObj = new URL(req.url || "/ws/live", `http://${req.headers.host || "localhost"}`);
@@ -417,26 +447,93 @@ async function startServer(): Promise<void> {
     }
 
     let closed = false;
+    let readySent = false;
     let activeSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+    const pendingAudioChunks: Array<{ data: string; mimeType: string }> = [];
 
-    const closeAll = () => {
-      if (closed) return;
-      closed = true;
-      if (activeSession) {
+    const pingInterval = setInterval(() => {
+      if (clientWs.readyState === WebSocket.OPEN) {
         try {
-          activeSession.close();
-        } catch {
-          // ignore close errors
-        }
-        activeSession = null;
-      }
-      if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
-        try {
-          clientWs.close();
+          clientWs.ping();
         } catch {
           // ignore
         }
       }
+    }, 20000);
+
+    const closeAll = (closeCode?: number, closeReason?: string) => {
+      if (closed) return;
+      closed = true;
+      clearInterval(pingInterval);
+      pendingAudioChunks.length = 0;
+      if (activeSession) {
+        const s = activeSession;
+        activeSession = null;
+        try {
+          s.close();
+        } catch {
+          // ignore close errors
+        }
+      }
+      if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
+        try {
+          clientWs.close(closeCode && closeCode >= 1000 && closeCode < 5000 ? closeCode : 1000, closeReason);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    // Register client listeners immediately so early frames/closes never race live.connect.
+    clientWs.on("message", (raw) => {
+      if (closed) return;
+      try {
+        const text = raw.toString();
+        if (text.length > 500_000) return;
+        const msg = JSON.parse(text) as {
+          type?: string;
+          audio?: string;
+          mimeType?: string;
+        };
+
+        if (msg.type === "ping") {
+          sendJson(clientWs, { type: "pong" });
+          return;
+        }
+
+        if (msg.type === "audio" && typeof msg.audio === "string" && msg.audio.length > 0) {
+          const mimeType = msg.mimeType || "audio/pcm;rate=16000";
+          if (!activeSession) {
+            if (pendingAudioChunks.length < 10) {
+              pendingAudioChunks.push({ data: msg.audio, mimeType });
+            }
+            return;
+          }
+          try {
+            activeSession.sendRealtimeInput({
+              audio: { data: msg.audio, mimeType },
+            });
+          } catch (sendErr) {
+            console.warn("[live] sendRealtimeInput warning:", sendErr);
+          }
+        }
+      } catch (parseErr) {
+        console.warn("[ws] Malformed message ignored:", parseErr);
+      }
+    });
+
+    clientWs.on("close", () => {
+      closeAll();
+    });
+
+    clientWs.on("error", () => {
+      closeAll();
+    });
+
+    const emitReadyOnce = () => {
+      if (closed || readySent) return;
+      readySent = true;
+      sendJson(clientWs, { type: "ready", model: LIVE_MODEL, voice: voiceName });
     };
 
     try {
@@ -462,148 +559,152 @@ async function startServer(): Promise<void> {
         },
         callbacks: {
           onopen: () => {
-            sendJson(clientWs, { type: "ready", model: LIVE_MODEL, voice: voiceName });
+            if (activeSession) {
+              emitReadyOnce();
+            }
           },
           onmessage: async (message: LiveServerMessage) => {
             if (closed) return;
+            try {
+              const content = message.serverContent;
 
-            const content = message.serverContent;
-
-            // Live captions from audio streams (strictly no text generation).
-            if (content?.inputTranscription?.text) {
-              sendJson(clientWs, {
-                type: "input_transcript",
-                text: content.inputTranscription.text,
-              });
-            }
-
-            if (content?.outputTranscription?.text) {
-              sendJson(clientWs, {
-                type: "output_transcript",
-                text: content.outputTranscription.text,
-              });
-            }
-
-            // Stream 24kHz PCM16 audio chunks back to the browser.
-            for (const part of content?.modelTurn?.parts ?? []) {
-              if (part.inlineData?.data) {
+              // Live captions from audio streams (strictly no text generation).
+              if (content?.inputTranscription?.text) {
                 sendJson(clientWs, {
-                  type: "audio",
-                  data: part.inlineData.data,
-                  mimeType: part.inlineData.mimeType || "audio/pcm;rate=24000",
+                  type: "input_transcript",
+                  text: content.inputTranscription.text,
                 });
               }
-            }
 
-            if (content?.interrupted) {
-              sendJson(clientWs, { type: "interrupted" });
-            }
+              if (content?.outputTranscription?.text) {
+                sendJson(clientWs, {
+                  type: "output_transcript",
+                  text: content.outputTranscription.text,
+                });
+              }
 
-            if (content?.turnComplete) {
-              sendJson(clientWs, { type: "turn_complete" });
-            }
-
-            // Handle function calls immediately.
-            const calls = message.toolCall?.functionCalls ?? [];
-            if (calls.length > 0 && activeSession) {
-              const responses = [];
-
-              for (const call of calls) {
-                const args = (call.args || {}) as Record<string, unknown>;
-
-                if (call.name === "showTopicPhotos") {
-                  const query = typeof args.query === "string" ? args.query.trim() : "";
-                  const title = typeof args.title === "string" ? args.title.trim() : undefined;
-                  const limit = typeof args.limit === "number" ? args.limit : 4;
-
-                  if (!query) {
-                    responses.push({
-                      id: call.id,
-                      name: call.name,
-                      response: { error: "Query is required to fetch photos." },
-                    });
-                    continue;
-                  }
-
-                  sendJson(clientWs, { type: "tool_pending", name: call.name, query });
-                  const showcase = await fetchWikimediaPhotos(query, title, limit);
-
-                  // Immediately push photos + detailed info payload to the UI.
+              // Stream 24kHz PCM16 audio chunks back to the browser.
+              for (const part of content?.modelTurn?.parts ?? []) {
+                if (part.inlineData?.data) {
                   sendJson(clientWs, {
-                    type: "tool_result_photos",
-                    payload: showcase,
-                  });
-
-                  responses.push({
-                    id: call.id,
-                    name: call.name,
-                    response: {
-                      status: showcase.photos.length > 0 ? "displayed" : "no_photos_found",
-                      title: showcase.title,
-                      photoCount: showcase.photos.length,
-                      photos: showcase.photos.map((p) => ({
-                        title: p.title,
-                        summary: p.details.slice(0, 220),
-                        source: p.source,
-                      })),
-                      note:
-                        showcase.photos.length > 0
-                          ? "Photos are displayed at the top of the screen with detailed information right below them. React playfully and mention what stands out."
-                          : "No matching photos were found. Acknowledge this playfully and offer to look up a related subject.",
-                    },
-                  });
-                } else if (call.name === "openWebsite") {
-                  const rawUrl = typeof args.url === "string" ? args.url : "";
-                  const label = typeof args.label === "string" ? args.label.trim() : "";
-                  const safeUrl = validateSafeExternalUrl(rawUrl);
-
-                  if (!safeUrl) {
-                    responses.push({
-                      id: call.id,
-                      name: call.name,
-                      response: { error: "Invalid website URL. Provide an http or https URL." },
-                    });
-                    continue;
-                  }
-
-                  const hostname = new URL(safeUrl).hostname.replace(/^www\./, "");
-                  sendJson(clientWs, {
-                    type: "tool_result_website",
-                    payload: {
-                      id: `link-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                      url: safeUrl,
-                      label: label || hostname,
-                      hostname,
-                      createdAt: Date.now(),
-                    },
-                  });
-
-                  responses.push({
-                    id: call.id,
-                    name: call.name,
-                    response: {
-                      status: "ready",
-                      url: safeUrl,
-                      label: label || hostname,
-                      note: "An interactive link card has been shown so the user can open it with one tap.",
-                    },
-                  });
-                } else {
-                  responses.push({
-                    id: call.id,
-                    name: call.name,
-                    response: { error: `Unknown tool: ${call.name}` },
+                    type: "audio",
+                    data: part.inlineData.data,
+                    mimeType: part.inlineData.mimeType || "audio/pcm;rate=24000",
                   });
                 }
               }
 
-              try {
-                activeSession?.sendToolResponse({
-                  functionResponses: responses,
-                });
-              } catch (toolErr) {
-                console.warn("[live] sendToolResponse failed:", toolErr);
+              if (content?.interrupted) {
+                sendJson(clientWs, { type: "interrupted" });
               }
+
+              if (content?.turnComplete) {
+                sendJson(clientWs, { type: "turn_complete" });
+              }
+
+              // Handle function calls immediately.
+              const calls = message.toolCall?.functionCalls ?? [];
+              if (calls.length > 0 && activeSession) {
+                const responses = [];
+
+                for (const call of calls) {
+                  const args = (call.args || {}) as Record<string, unknown>;
+
+                  if (call.name === "showTopicPhotos") {
+                    const query = typeof args.query === "string" ? args.query.trim() : "";
+                    const title = typeof args.title === "string" ? args.title.trim() : undefined;
+                    const limit = typeof args.limit === "number" ? args.limit : 4;
+
+                    if (!query) {
+                      responses.push({
+                        id: call.id,
+                        name: call.name,
+                        response: { error: "Query is required to fetch photos." },
+                      });
+                      continue;
+                    }
+
+                    sendJson(clientWs, { type: "tool_pending", name: call.name, query });
+                    const showcase = await fetchWikimediaPhotos(query, title, limit);
+
+                    sendJson(clientWs, {
+                      type: "tool_result_photos",
+                      payload: showcase,
+                    });
+
+                    responses.push({
+                      id: call.id,
+                      name: call.name,
+                      response: {
+                        status: showcase.photos.length > 0 ? "displayed" : "no_photos_found",
+                        title: showcase.title,
+                        photoCount: showcase.photos.length,
+                        photos: showcase.photos.map((p) => ({
+                          title: p.title,
+                          summary: p.details.slice(0, 220),
+                          source: p.source,
+                        })),
+                        note:
+                          showcase.photos.length > 0
+                            ? "Photos are displayed at the top of the screen with detailed information right below them. React playfully and mention what stands out."
+                            : "No matching photos were found. Acknowledge this playfully and offer to look up a related subject.",
+                      },
+                    });
+                  } else if (call.name === "openWebsite") {
+                    const rawUrl = typeof args.url === "string" ? args.url : "";
+                    const label = typeof args.label === "string" ? args.label.trim() : "";
+                    const safeUrl = validateSafeExternalUrl(rawUrl);
+
+                    if (!safeUrl) {
+                      responses.push({
+                        id: call.id,
+                        name: call.name,
+                        response: { error: "Invalid website URL. Provide an http or https URL." },
+                      });
+                      continue;
+                    }
+
+                    const hostname = new URL(safeUrl).hostname.replace(/^www\./, "");
+                    sendJson(clientWs, {
+                      type: "tool_result_website",
+                      payload: {
+                        id: `link-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                        url: safeUrl,
+                        label: label || hostname,
+                        hostname,
+                        createdAt: Date.now(),
+                      },
+                    });
+
+                    responses.push({
+                      id: call.id,
+                      name: call.name,
+                      response: {
+                        status: "ready",
+                        url: safeUrl,
+                        label: label || hostname,
+                        note: "An interactive link card has been shown so the user can open it with one tap.",
+                      },
+                    });
+                  } else {
+                    responses.push({
+                      id: call.id,
+                      name: call.name,
+                      response: { error: `Unknown tool: ${call.name}` },
+                    });
+                  }
+                }
+
+                try {
+                  activeSession?.sendToolResponse({
+                    functionResponses: responses,
+                  });
+                } catch (toolErr) {
+                  console.warn("[live] sendToolResponse failed:", toolErr);
+                }
+              }
+            } catch (msgErr) {
+              console.error("[live] onmessage handler error:", msgErr);
             }
           },
           onerror: (err: unknown) => {
@@ -621,64 +722,40 @@ async function startServer(): Promise<void> {
                 code: event?.code,
                 reason: event?.reason || "Session closed.",
               });
-              closeAll();
+              closeAll(1000, "Upstream closed");
             }
           },
         },
       });
 
       if (closed) {
-        session.close();
+        try {
+          session.close();
+        } catch {
+          // ignore
+        }
         return;
       }
+
       activeSession = session;
+      emitReadyOnce();
+
+      while (pendingAudioChunks.length > 0 && !closed) {
+        const chunk = pendingAudioChunks.shift();
+        if (chunk) {
+          try {
+            activeSession.sendRealtimeInput({ audio: chunk });
+          } catch {
+            // ignore
+          }
+        }
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to connect to Gemini Live API.";
       console.error("[live] Connect failed:", msg);
       sendJson(clientWs, { type: "error", message: msg });
-      closeAll();
-      return;
+      closeAll(1011, "Connect failed");
     }
-
-    const pingInterval = setInterval(() => {
-      if (clientWs.readyState === WebSocket.OPEN) {
-        clientWs.ping();
-      }
-    }, 25000);
-
-    clientWs.on("message", (raw) => {
-      if (closed || !activeSession) return;
-      try {
-        const text = raw.toString();
-        if (text.length > 500_000) return;
-        const msg = JSON.parse(text) as {
-          type?: string;
-          audio?: string;
-          mimeType?: string;
-        };
-
-        if (msg.type === "audio" && typeof msg.audio === "string" && msg.audio.length > 0) {
-          activeSession.sendRealtimeInput({
-            audio: {
-              data: msg.audio,
-              mimeType: msg.mimeType || "audio/pcm;rate=16000",
-            },
-          });
-        }
-      } catch (parseErr) {
-        console.warn("[ws] Malformed message ignored:", parseErr);
-      }
-    });
-
-    clientWs.on("close", () => {
-      clearInterval(pingInterval);
-      closeAll();
-    });
-
-    clientWs.on("error", () => {
-      clearInterval(pingInterval);
-      closeAll();
-    });
   });
 
   if (process.env.NODE_ENV !== "production") {

@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ExternalLink,
   RotateCcw,
+  Smartphone,
   X,
 } from 'lucide-react';
 import { AudioStreamer } from './lib/audioStreamer';
@@ -19,6 +20,12 @@ import {
 import { VoiceOrb } from './components/VoiceOrb';
 import { PhotoShowcasePanel } from './components/PhotoShowcasePanel';
 import { VoiceDock } from './components/VoiceDock';
+import { AndroidApkModal } from './components/AndroidApkModal';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
 
 const ORB_AVATAR_URL = '/src/assets/images/jarvis_voice_orb_1798265977942.jpg';
 
@@ -50,6 +57,8 @@ export default function App() {
   const [lightboxPhoto, setLightboxPhoto] = useState<PhotoItem | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [avatarFailed, setAvatarFailed] = useState(false);
+  const [apkModalOpen, setApkModalOpen] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
   const audioRef = useRef<AudioStreamer>(new AudioStreamer());
   const sessionRef = useRef<LiveSession | null>(null);
@@ -240,6 +249,26 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [lightboxPhoto]);
 
+  // Capture Android Chrome PWA install prompt when available
+  useEffect(() => {
+    const onBeforeInstall = (event: Event) => {
+      event.preventDefault();
+      setInstallPrompt(event as BeforeInstallPromptEvent);
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    return () => window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+  }, []);
+
+  const handleInstallApp = useCallback(async () => {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    const choice = await installPrompt.userChoice;
+    if (choice.outcome === 'accepted') {
+      setInstallPrompt(null);
+      setApkModalOpen(false);
+    }
+  }, [installPrompt]);
+
   const handleToggleConnect = useCallback(() => {
     const session = sessionRef.current;
     if (!session) return;
@@ -331,20 +360,32 @@ export default function App() {
           })}
         </nav>
 
-        <button
-          type="button"
-          onClick={handleResetChat}
-          disabled={isEmpty}
-          aria-label="Clear conversation"
-          className={`inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#d9a88f] ${
-            isEmpty
-              ? 'cursor-not-allowed text-[#4e4b47]'
-              : 'text-[#cbc7c0] hover:bg-white/[0.06] hover:text-[#f2f0ec]'
-          }`}
-        >
-          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-          <span className="hidden sm:inline">Clear</span>
-        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setApkModalOpen(true)}
+            aria-label="Open Android APK options"
+            className="inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium text-[#d9a88f] transition-colors hover:bg-white/[0.06] hover:text-[#e6c2ae] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#d9a88f]"
+          >
+            <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>APK</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleResetChat}
+            disabled={isEmpty}
+            aria-label="Clear conversation"
+            className={`inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#d9a88f] ${
+              isEmpty
+                ? 'cursor-not-allowed text-[#4e4b47]'
+                : 'text-[#cbc7c0] hover:bg-white/[0.06] hover:text-[#f2f0ec]'
+            }`}
+          >
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">Clear</span>
+          </button>
+        </div>
       </header>
 
       {/* Main Scrollable Stage */}
@@ -599,6 +640,13 @@ export default function App() {
           </div>
         </div>
       )}
+      {/* Android APK Options Modal */}
+      <AndroidApkModal
+        open={apkModalOpen}
+        onClose={() => setApkModalOpen(false)}
+        installPrompt={installPrompt}
+        onInstallApp={handleInstallApp}
+      />
     </div>
   );
 }
