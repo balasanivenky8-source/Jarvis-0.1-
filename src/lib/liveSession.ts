@@ -86,8 +86,24 @@ export class LiveSession {
       return;
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws/live?voice=${encodeURIComponent(voiceName)}`;
+    const configuredBackend = (
+      import.meta.env.VITE_BACKEND_URL as string | undefined
+    )?.trim();
+    let wsUrl: string;
+    if (configuredBackend) {
+      try {
+        const parsed = new URL(configuredBackend);
+        const wsProtocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+        const basePath = parsed.pathname.replace(/\/+$/, '');
+        wsUrl = `${wsProtocol}//${parsed.host}${basePath}/ws/live?voice=${encodeURIComponent(voiceName)}`;
+      } catch {
+        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        wsUrl = `${protocol}//${window.location.host}/ws/live?voice=${encodeURIComponent(voiceName)}`;
+      }
+    } else {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      wsUrl = `${protocol}//${window.location.host}/ws/live?voice=${encodeURIComponent(voiceName)}`;
+    }
 
     try {
       this.ws = new WebSocket(wsUrl);
